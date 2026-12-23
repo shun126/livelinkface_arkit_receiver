@@ -1,5 +1,10 @@
 import importlib.util
+import socket
+import struct
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -685,9 +690,209 @@ class LiveLinkFaceBoneTests(unittest.TestCase):
         self.assertEqual(collapsible, {"LFO_bones": True, "LFO_timelapse": True})
 
 
+def make_packet(values):
+    """Live Link Face と同じ形式のパケットを作る"""
+    uuid = b"00000000-0000-0000-0000-000000000000"
+    name = b"iPhone"
+    return b"".join((
+        struct.pack(">b", 6),
+        struct.pack(">i", len(uuid)), uuid,
+        struct.pack(">i", len(name)), name,
+        struct.pack(">ifii", 0, 0.0, 60, 1),
+        struct.pack(">B", len(values)),
+        struct.pack(f">{len(values)}f", *values),
+    ))
+
+
+class LiveLinkFaceReceiverTests(unittest.TestCase):
+    """受信の開始・停止を、実際に UDP パケットを送って確認する"""
+
+    @classmethod
+    def setUpClass(cls):
+        addon.register()
+
+    @classmethod
+    def tearDownClass(cls):
+        addon.unregister()
+
+    def setUp(self):
+        bpy.ops.wm.read_homefile(use_empty=True)
+        bpy.context.preferences.edit.use_global_undo = True
+        addon.shared_values = None
+        self.threads_before = set(threading.enumerate())
+        self.sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(self.sender.close)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.props.listen_ip = "127.0.0.1"
+        self.props.listen_port = self.port
+        create_mesh_object("Face", ["jawOpen"])
+        self.props.target_objects.add().target_object = bpy.data.objects["Face"]
+        bpy.ops.ed.undo_push(message="Set up test")
+
+    def tearDown(self):
+        if self.props.running:
+            bpy.ops.livelinkface.stop()
+
+    # Undo やファイルの読み込みで古い参照は無効になるので、毎回取り直す
+    @property
+    def props(self):
+        return bpy.context.scene.livelinkface_props
+
+    @property
+    def jaw_open(self):
+        return bpy.data.objects["Face"].data.shape_keys.key_blocks["jawOpen"]
+
+    def receiver_threads(self):
+        return [t for t in threading.enumerate() if t not in self.threads_before]
+
+    def assertNoReceiverThreads(self):
+        deadline = time.monotonic() + 2.0
+        while self.receiver_threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.receiver_threads(), [])
+
+    def send(self, value, count=None):
+        values = [value] * (addon.LIVELINK_VALUE_COUNT if count is None else count)
+        self.sender.sendto(make_packet(values), ("127.0.0.1", self.port))
+
+    def receive(self, value):
+        """パケットを送り、届いた値がモデルに適用されるまで待つ"""
+        serial = addon.shared_values_serial
+        deadline = time.monotonic() + 2.0
+        while addon.shared_values_serial == serial:
+            self.assertLess(time.monotonic(), deadline, "packet was not received")
+            self.send(value)
+            time.sleep(0.01)
+        return addon.process_queue()
+
+    def assertReceiving(self, value):
+        self.assertTrue(self.props.running)
+        self.assertIsNotNone(self.receive(value), "timer stopped")
+        self.assertAlmostEqual(self.jaw_open.value, value, places=5)
+        self.assertEqual(len(self.receiver_threads()), 1)
+
+    def test_start_and_stop(self):
+        self.assertEqual(bpy.ops.livelinkface.start(), {'FINISHED'})
+        self.assertReceiving(0.5)
+
+        self.assertEqual(bpy.ops.livelinkface.stop(), {'FINISHED'})
+        self.assertFalse(self.props.running)
+        self.assertNoReceiverThreads()
+
+    def test_undo_after_stop_keeps_timelapse_keys(self):
+        self.props.timelapse_enabled = True
+        self.props.timelapse_interval = 1
+        bpy.ops.ed.undo_push(message="Enable timelapse")
+
+        def key_count():
+            fcurves = addon.get_fcurves(bpy.data.objects["Face"].data.shape_keys)
+            fcurve = fcurves.find('key_blocks["jawOpen"].value') if fcurves else None
+            return len(fcurve.keyframe_points) if fcurve else 0
+
+        bpy.ops.livelinkface.start('EXEC_DEFAULT', True)
+        for i in range(5):
+            self.receive(i / 10)
+        bpy.ops.livelinkface.stop('EXEC_DEFAULT', True)
+        recorded = key_count()
+        self.assertGreater(recorded, 0)
+
+        bpy.ops.object.empty_add('EXEC_DEFAULT', True)
+        bpy.ops.ed.undo()
+
+        self.assertEqual(key_count(), recorded)
+
+    def test_undo_does_not_stop_receiving(self):
+        bpy.ops.livelinkface.start('EXEC_DEFAULT', True)
+        bpy.ops.object.empty_add('EXEC_DEFAULT', True)
+        bpy.ops.ed.undo()
+
+        self.assertReceiving(0.5)
+
+    def test_switching_scene_does_not_stop_receiving(self):
+        bpy.ops.livelinkface.start()
+        other = bpy.data.scenes.new("Other")
+        with bpy.context.temp_override(scene=other):
+            self.assertEqual(bpy.context.scene, other)
+            self.assertTrue(self.props.running)
+            self.assertIsNotNone(addon.process_queue(), "timer stopped")
+
+        self.assertReceiving(0.5)
+
+    def test_file_saved_while_receiving_can_start_after_reopening(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "receiving.blend")
+            bpy.ops.livelinkface.start()
+            bpy.ops.wm.save_as_mainfile(filepath=path)
+            bpy.ops.wm.open_mainfile(filepath=path)
+
+            self.assertFalse(self.props.running)
+            self.assertNoReceiverThreads()
+            self.assertEqual(bpy.ops.livelinkface.start(), {'FINISHED'})
+            self.assertReceiving(0.5)
+
+    def test_start_reports_port_in_use(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            # 相手が共有を許可していても、同じポートには相乗りしない
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            other.bind(("127.0.0.1", self.port))
+
+            with self.assertRaisesRegex(RuntimeError, "Cannot listen on"):
+                bpy.ops.livelinkface.start()
+            self.assertFalse(self.props.running)
+            self.assertNoReceiverThreads()
+
+        self.assertEqual(bpy.ops.livelinkface.start(), {'FINISHED'})
+
+    def test_start_reports_invalid_ip(self):
+        # 192.0.2.1 は文書用のアドレスで、この PC には割り当てられない
+        for ip in ("192.0.2.1", "192.168.0..1"):
+            with self.subTest(ip=ip):
+                self.props.listen_ip = ip
+                with self.assertRaisesRegex(RuntimeError, "Cannot listen on"):
+                    bpy.ops.livelinkface.start()
+                self.assertFalse(self.props.running)
+
+    def test_restart_does_not_apply_previous_values(self):
+        bpy.ops.livelinkface.start()
+        self.assertReceiving(0.7)
+        bpy.ops.livelinkface.stop()
+        bpy.ops.livelinkface.clear_shape_keys()
+
+        bpy.ops.livelinkface.start()
+        addon.process_queue()
+
+        self.assertEqual(self.jaw_open.value, 0.0)
+
+    def test_packet_without_enough_values_is_ignored(self):
+        bpy.ops.livelinkface.start()
+        self.assertReceiving(0.25)
+        serial = addon.shared_values_serial
+
+        for count in (0, 10, len(addon.ARKit_BLENDSHAPES) - 1):
+            self.send(0.9, count)
+        time.sleep(0.2)
+        addon.process_queue()
+
+        self.assertEqual(addon.shared_values_serial, serial)
+        self.assertAlmostEqual(self.jaw_open.value, 0.25, places=5)
+        self.assertReceiving(0.5)
+
+    def test_unregister_stops_receiving(self):
+        bpy.ops.livelinkface.start()
+        addon.unregister()
+        try:
+            self.assertNoReceiverThreads()
+            self.assertFalse(bpy.app.timers.is_registered(addon.process_queue))
+        finally:
+            addon.register()
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite()
-    for case in (LiveLinkFaceAddonTests, LiveLinkFaceBoneTests):
+    for case in (LiveLinkFaceAddonTests, LiveLinkFaceBoneTests, LiveLinkFaceReceiverTests):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
