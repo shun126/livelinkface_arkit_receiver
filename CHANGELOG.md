@@ -1,5 +1,25 @@
 # LiveLinkFace ARKit Receiver for Blender
 
+## 20261223-0.5.1
+### Changes
+* Fixed undo after a timelapse recording deleting all recorded keys
+* Fixed receiving stopping after undo or after switching scenes
+* Fixed Start not working after reopening a file that was saved while receiving
+* Start now shows an error when the IP or port cannot be used, instead of reporting that it is listening
+* The port is no longer shared with other applications
+* Fixed Start applying the values left over from the previous session
+* Fixed the update stopping when a packet with too few values is received
+* Receiving now stops when another file is opened or the add-on is disabled
+### 変更点
+* タイムラプス記録の後に Undo すると、記録したキーがすべて消える不具合を修正
+* Undo やシーンの切り替えで受信が止まる不具合を修正
+* 受信中に保存したファイルを開き直すと Start できない不具合を修正
+* IP やポートが使えないときに、受信中と表示せずエラーを表示するように変更
+* 他のアプリとポートを共有しないように変更
+* Start したときに前回の受信で残った値が適用される不具合を修正
+* 値が足りないパケットを受信すると更新が止まる不具合を修正
+* 別のファイルを開いたとき、またはアドオンを無効にしたときに受信を停止するように変更
+
 ## 20261126-0.5
 ### Changes
 * Drive eye, neck and head bones from the received rotation values (#13)
