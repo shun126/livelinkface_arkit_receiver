@@ -46,6 +46,8 @@ English | [日本語](README.ja.md)
 * In the app's Live Link settings, add a target:
   * **IP address**: the local IP address of the PC running Blender (e.g. `192.168.0.10`)
   * **Port**: `11111` (default)
+* To rotate the neck and head, turn on **Stream Head Rotation** in the [app settings](https://dev.epicgames.com/documentation/en-us/unreal-engine/recording-face-animation-on-ios-device-in-unreal-engine).
+  While it is off, the app does not send head rotation.
 
 ## 2. Set up Blender
 
@@ -62,15 +64,40 @@ Click **Stop LiveLinkFace** to stop receiving.
 
 ## 3. Set up bones (eyes, neck, head)
 
-Expand the **Bones** section of the LiveLinkFace panel.
+Shape keys do not rotate the neck and head. Use these settings when the eyes, neck or head of your model are rotated by bones.
+Everything is in the **Bones** section of the LiveLinkFace panel, and can be changed while receiving.
 
-1. Set **Armature** to the armature you want to drive.
-1. Enable **Drive Eye Bones** and/or **Drive Neck/Head Bones** (both are off by default).
-1. Pick the bones. If the neck is empty, the head bone receives the full head rotation.
-1. Use **Neck Weight** to set the neck's share of the rotation (default 0.4, leaving 0.6 for the head).
-1. If the motion is too large or too small, adjust **Eye Scale** / **Head Scale**.
+### Choose the bones
+
+In Pose Mode, rotate a bone by hand. If the eyeball, neck or head follows, that is the bone to use.
+
+If your rig has control bones (such as Rigify or Auto-Rig Pro), pick the **control bone**, not the deform bone.
+A deform bone that follows a control bone through constraints does not move, even when a rotation is written to it.
 
 The bone's `rotation_mode` is never changed, so Quaternion, Euler and Axis Angle rigs all work.
+
+### Eyes
+
+1. Set **Armature** to the armature you want to drive.
+1. Enable **Drive Eye Bones** (off by default).
+1. Set **Left Eye Bone** and **Right Eye Bone**. The defaults are `eye.L` and `eye.R`, so change them if your bones have other names.
+1. Click **Start LiveLinkFace** and look up, down, left and right. If the motion is too large or too small, adjust **Eye Scale**.
+
+The `eyeLook...` shape keys are applied at the same time. If both the shape keys and the bones move the eyeballs, the motion adds up. In that case, turn off **Drive Eye Bones**.
+
+### Neck and head
+
+1. Turn on **Stream Head Rotation** in the iPhone app, and mount the iPhone in front of your face. The rotation is measured relative to the iPhone.
+1. Set **Armature** to the armature you want to drive.
+1. Enable **Drive Neck/Head Bones** (off by default).
+1. Set **Neck Bone** and **Head Bone** (both are empty by default).
+1. Click **Start LiveLinkFace** and move your head. Use **Neck Weight** to change how the rotation is shared, and **Head Scale** to change its size.
+
+| Bones you set | How the rotation is applied |
+| --- | --- |
+| Neck and head | The neck gets **Neck Weight** (default 0.4) and the head gets the rest (0.6) |
+| Head only | The head gets the full rotation |
+| Neck only | The neck gets the full rotation |
 
 ### Axis mapping
 
@@ -82,7 +109,18 @@ For each of Pitch, Yaw and Roll you can choose a local axis (X / Y / Z) and inve
 | Eyes | X | Z | Y | Forward |
 | Neck / Head | X | Y | Z | Up |
 
+While receiving, make one movement at a time and check each channel.
+
+| Your movement | Channel |
+| --- | --- |
+| Look or nod up and down | Pitch |
+| Look or turn left and right | Yaw |
+| Tilt your head toward a shoulder | Roll |
+
 If a bone turns the wrong way, invert that channel. If it turns around the wrong axis, change the axis.
+To see the local axes of the bones, enable **Axes** in the armature's **Object Data Properties > Viewport Display**.
+
+Bones keep their last rotation after you stop receiving or pick another bone. To reset them, select them in Pose Mode and press `Alt+R`.
 
 ### Custom properties (for drivers)
 
@@ -92,6 +130,17 @@ Unlike shape keys, they keep negative values, so they can be used as driver inpu
 `headYaw` `headPitch` `headRoll` `leftEyeYaw` `leftEyePitch` `leftEyeRoll` `rightEyeYaw` `rightEyePitch` `rightEyeRoll`
 
 The values are the received values. Mirror is applied, but Scale is not.
+
+### If the neck or head does not rotate
+
+Check whether the head rotation reaches Blender.
+
+1. Set **Armature** and enable **Write Custom Properties**.
+1. Select that armature and open **Object Properties > Custom Properties**.
+1. While receiving, turn your head left and right and check `headYaw`. The display may not refresh by itself, so **move the mouse over the panel** to see the current value.
+
+* The face moves but `headYaw` stays at 0: the iPhone is not sending the rotation. Turn on **Stream Head Rotation** in the app settings.
+* `headYaw` changes: check **Drive Neck/Head Bones**, the bone names, and whether you picked the control bone.
 
 ## Panel options
 
@@ -137,6 +186,10 @@ For details on each blendshape, see [Apple's ARKit documentation](https://develo
 | Some shape keys do not move | Shape key name mismatch | Rename the shape keys to the exact ARKit names (case-sensitive) |
 | Motion is choppy | Network latency | Use a wired LAN or 5 GHz Wi-Fi |
 | Left and right are reversed | Model orientation | Enable **Mirror Left/Right** |
+| The neck and head do not rotate | The iPhone is not sending head rotation | Turn on **Stream Head Rotation** in the app settings |
+| The eye, neck or head bones do not rotate | The option is off, or the bone is not set | Enable **Drive Eye Bones** / **Drive Neck/Head Bones** and set the bones |
+| The bones are set but the model does not follow | A deform bone controlled by constraints is selected | Pick the control bone |
+| The eyes move too much | Both the `eyeLook...` shape keys and the bones move the eyeballs | Turn off **Drive Eye Bones** |
 | A bone turns the wrong way | Axis mapping does not match the bone | Change the axis or invert it in the **Bones** section |
 | "Cannot clear while running" | Receiver is running | Click **Stop LiveLinkFace** first, then clear |
 
