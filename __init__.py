@@ -1,7 +1,7 @@
 bl_info = {
     "name": "LiveLinkFace ARKit Receiver",
     "author": "Shun Moriya",
-    "version": (0, 5),
+    "version": (0, 5, 1),
     "blender": (4, 5, 0),
     "location": "View3D sidebar > LiveLinkFace",
     "description": "Receive ARKit blendshapes and head/eye rotation via UDP and drive shapekeys and bones in real-time",
@@ -13,6 +13,7 @@ import bpy
 import threading
 import socket
 import struct
+from bpy.app.handlers import persistent
 from bpy.props import EnumProperty, IntProperty, BoolProperty, FloatProperty, StringProperty, PointerProperty, CollectionProperty
 from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras import anim_utils
@@ -144,7 +145,7 @@ for i, blendshape in enumerate(ARKit_BLENDSHAPES):
             continue
         MIRRORABLE_BLENDSHAPE_PAIRS.append(LeftRightBlendshapeIdxs(left_idx, right_idx))
 
-receiver_thread_stop_event = threading.Event()
+# 受信スレッドとタイマーは Blender 全体で1つだけ動かす
 receiver_thread_handle = None
 shared_values = None
 # 受信したパケットの通し番号。新しいデータが届いたかどうかの判定に使う
@@ -156,86 +157,105 @@ timelapse_recorded_serial = 0
 # ---------------------------
 # レシーバースレッド
 # ---------------------------
+def parse_packet(data):
+    """パケットから値の配列を取り出す。値が足りないパケットでは None を返す"""
+    # https://github.com/aelzeiny/Animoji/blob/main/livelink.py
+    offset = 1  # メッセージタイプ
+    for _ in ("UUID", "デバイス名"):
+        length = struct.unpack_from(">i", data, offset)[0]
+        if length < 0:
+            return None
+        offset += 4 + length
+    offset += struct.calcsize(">ifii")  # フレーム時刻
+    offset += 1  # 値の数
+
+    # 残りは float 配列
+    count = (len(data) - offset) // 4
+    if count < len(ARKit_BLENDSHAPES):
+        return None
+    return struct.unpack_from(f">{count}f", data, offset)
+
+def open_socket(ip, port):
+    """待ち受け用のソケットを開く。使用中のポートや誤った IP では例外を送出する"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # SO_REUSEADDR は使わない。Windows では使用中のポートにもバインドできてしまい、
+        # どちらのアプリにデータが届くか分からなくなる
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((ip, port))
+        # 停止時にスレッドの終了を待つので短くする
+        sock.settimeout(0.1)
+    except Exception:
+        sock.close()
+        raise
+    return sock
+
 class receiver_thread(threading.Thread):
-    def __init__(self, ip, port, stop_event):
+    def __init__(self, sock):
         super().__init__(daemon=True)
-        self.ip = ip
-        self.port = port
-        self.stop_event = stop_event
-        self.sock = None
+        self.sock = sock
+        self.stop_event = threading.Event()
 
     def run(self):
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.sock.bind((self.ip, self.port))
-            self.sock.settimeout(0.5)
-            print(f"[LiveLinkFace] Listening on {self.ip}:{self.port}")
+        global shared_values, shared_values_serial
+        with self.sock:
+            ip, port = self.sock.getsockname()
+            print(f"[LiveLinkFace] Listening on {ip}:{port}")
             while not self.stop_event.is_set():
                 try:
                     data, _ = self.sock.recvfrom(65536)
-                    #print(f"Received packet size={len(data)} bytes")
-                    # 16進ダンプに変換
-                    #print(" ".join(f"{b:02X}" for b in data))
-
-                    # https://github.com/aelzeiny/Animoji/blob/main/livelink.py
-                    #if version != 6:
-                    #    raise NotImplementedError("Cannot support packet version: " + str(version))
-                    offset = 0
-
-                    # 先頭4バイト = メッセージタイプ
-                    msg_type = struct.unpack_from(">b", data, offset)[0]
-                    offset += 1
-
-                    uuid_length = struct.unpack_from(">i", data, offset)[0]
-                    offset += 4
-
-                    # UUID (36文字)
-                    uuid = data[offset:offset+36].decode("utf-8")
-                    offset += 36
-
-                    # デバイス名の長さ
-                    device_name_length = struct.unpack_from(">i", data, offset)[0]
-                    offset += 4
-
-                    # デバイス名
-                    device_name = data[offset:offset+device_name_length].decode("utf-8")
-                    offset += device_name_length
-                    offset += 1
-
-                    #frametime = struct.unpack_from('>ifii', data, offset)
-                    #offset += struct.calcsize('>ifii')
-                    offset += 4
-                    offset += 4
-                    offset += 4
-                    offset += 4
-
-                    # 残りは float 配列
-                    values = struct.unpack_from(">" + "f" * ((len(data)-offset)//4), data, offset)
-                    #for i, v in enumerate(values):
-                    #    print(f"{i:03}: {v}")
-                    #values = struct.unpack("<" + "f" * 52, data[:52*4])
-                    #print(values)bpy.app.timers.register(lambda: apply_blendshapes(target_obj, values), first_interval=0.0)
-
-                    with shared_values_lock:
-                        global shared_values, shared_values_serial
-                        shared_values = values
-                        shared_values_serial += 1
-
+                    values = parse_packet(data)
                 except socket.timeout:
                     continue
                 except Exception as e:
-                    print("recv error:", e)
+                    print("[LiveLinkFace] recv error:", e)
                     continue
-        except Exception as e:
-            print("receiver setup error:", e)
-        finally:
-            if self.sock:
-                try:
-                    self.sock.close()
-                except:
-                    pass
-            print("[LiveLinkFace] Receiver thread exiting")
+
+                if values is None:
+                    continue
+                with shared_values_lock:
+                    shared_values = values
+                    shared_values_serial += 1
+        print("[LiveLinkFace] Receiver thread exiting")
+
+def is_receiving():
+    """受信中かどうかを、実際に動いているスレッドとタイマーから判定する
+
+    シーンのプロパティに持たせると、Undo・シーンの切り替え・ファイルの保存で
+    実際の状態とずれてしまう
+    """
+    return (receiver_thread_handle is not None
+            and receiver_thread_handle.is_alive()
+            and bpy.app.timers.is_registered(process_queue))
+
+def start_receiver(ip, port):
+    """受信を開始する。待ち受けできないときは例外を送出し、受信は始めない"""
+    global receiver_thread_handle, shared_values, timelapse_recorded_serial
+    stop_receiver()
+    sock = open_socket(ip, port)
+    # 前回の受信で残った値を適用・記録しない
+    with shared_values_lock:
+        shared_values = None
+        timelapse_recorded_serial = shared_values_serial
+    receiver_thread_handle = receiver_thread(sock)
+    receiver_thread_handle.start()
+    bpy.app.timers.register(process_queue)
+
+def stop_receiver():
+    """受信を停止し、スレッドが終了してポートが解放されるまで待つ"""
+    global receiver_thread_handle
+    if bpy.app.timers.is_registered(process_queue):
+        bpy.app.timers.unregister(process_queue)
+    if receiver_thread_handle is not None:
+        receiver_thread_handle.stop_event.set()
+        receiver_thread_handle.join(timeout=1.0)
+        receiver_thread_handle = None
+
+@persistent
+def stop_receiver_on_load(*_args):
+    """別のファイルを開く前に受信を停止する（タイマーはファイルを開くと失われる）"""
+    stop_receiver()
 
 def apply_blendshapes(target_obj, values):
     for i, key in enumerate(ARKit_BLENDSHAPES):
@@ -535,7 +555,7 @@ def process_queue():
             scene.frame_set(current_frame + props.timelapse_interval)
 
     # keep timer running if running
-    if bpy.context.scene.livelinkface_props.running:
+    if is_receiving():
         return 1.0 / 60.0
     else:
         return None
@@ -589,7 +609,7 @@ class LFO_OT_remove_object(bpy.types.Operator):
 class LFProperties(PropertyGroup):
     listen_ip: StringProperty(name="IP", default="0.0.0.0", description="IP to bind (usually 0.0.0.0)")
     listen_port: IntProperty(name="Port", default=11111, min=1024, max=65535)
-    running: BoolProperty(name="Running", default=False)
+    running: BoolProperty(name="Running", get=lambda self: is_receiving())
     target_objects: CollectionProperty(type=LFObjectItem)
     active_index: IntProperty()
     timelapse_enabled: BoolProperty(
@@ -710,28 +730,19 @@ class LFO_OT_start(Operator):
     bl_label = "Start LiveLinkFace"
 
     def execute(self, context):
-        global receiver_thread_handle, receiver_thread_stop_event, timelapse_recorded_serial
         props = context.scene.livelinkface_props
-        if props.running:
+        if is_receiving():
             self.report({'WARNING'}, "Already running")
             return {'CANCELLED'}
-        # 前回の受信で残った値をタイムラプスで記録しない
-        with shared_values_lock:
-            timelapse_recorded_serial = shared_values_serial
-        props.timelapse_counter = 0
-        receiver_thread_stop_event = threading.Event()
-        # bind to 0.0.0.0 by default
-        ip = props.listen_ip
-        try:
-            port = int(props.listen_port)
-        except:
-            port = 11111
-        receiver_thread_handle = receiver_thread(ip, port, receiver_thread_stop_event)
-        receiver_thread_handle.start()
-        props.running = True
 
-        # start timer
-        bpy.app.timers.register(process_queue)
+        # bind to 0.0.0.0 by default
+        ip, port = props.listen_ip, props.listen_port
+        try:
+            start_receiver(ip, port)
+        except (OSError, UnicodeError) as e:
+            self.report({'ERROR'}, f"Cannot listen on {ip}:{port} ({e})")
+            return {'CANCELLED'}
+        props.timelapse_counter = 0
 
         self.report({'INFO'}, f"LiveLinkFace listening on {ip}:{port}")
         return {'FINISHED'}
@@ -739,18 +750,15 @@ class LFO_OT_start(Operator):
 class LFO_OT_stop(Operator):
     bl_idname = "livelinkface.stop"
     bl_label = "Stop LiveLinkFace"
+    # タイムラプスで記録したキーを Undo 履歴に残す。残さないと、次の操作を Undo したときに
+    # 受信開始前まで戻り、記録したキーがすべて消える
+    bl_options = {'UNDO'}
 
     def execute(self, context):
-        global receiver_thread_handle, receiver_thread_stop_event
-        props = context.scene.livelinkface_props
-        if not props.running:
+        if not is_receiving():
             self.report({'WARNING'}, "Not running")
             return {'CANCELLED'}
-        props.running = False
-        if receiver_thread_stop_event:
-            receiver_thread_stop_event.set()
-        # allow thread to exit
-        receiver_thread_handle = None
+        stop_receiver()
         self.report({'INFO'}, "Stopped LiveLinkFace")
         return {'FINISHED'}
 
@@ -999,8 +1007,12 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.livelinkface_props = PointerProperty(type=LFProperties)
+    bpy.app.handlers.load_pre.append(stop_receiver_on_load)
 
 def unregister():
+    stop_receiver()
+    if stop_receiver_on_load in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(stop_receiver_on_load)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
     try:
